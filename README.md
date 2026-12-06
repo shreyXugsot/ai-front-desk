@@ -226,3 +226,8 @@ Everyone who has raised a pull request on this repository, with their profile, P
 | <img src="https://github.com/leemaxyum.png?size=64" width="48" height="48" alt="leemaxyum" /> | [@leemaxyum](https://github.com/leemaxyum) | [#1](https://github.com/shreyXugsot/ai-front-desk/pull/1) — merged, [#2](https://github.com/shreyXugsot/ai-front-desk/pull/2) — closed, [#5](https://github.com/shreyXugsot/ai-front-desk/pull/5) — merged | The OkGhumo vendor front desk UI and hosted demo, the vendor dashboard views, and then the two interfaces — customer page and vendor workspace. |
 | <img src="https://github.com/Arisuushatap.png?size=64" width="48" height="48" alt="Arisuushatap" /> | [@Arisuushatap](https://github.com/Arisuushatap) | [#4](https://github.com/shreyXugsot/ai-front-desk/pull/4) — merged | The one-page B2B scope, build order and pilot scorecard (`PRODUCT-SPEC.md`). |
 | <img src="https://github.com/Anannya2601.png?size=64" width="48" height="48" alt="Anannya2601" /> | [@Anannya2601](https://github.com/Anannya2601) | [#3](https://github.com/shreyXugsot/ai-front-desk/pull/3) — merged | A housekeeping commit on the repository. |
+
+
+## Contributing safely
+
+Keep pull requests focused on the concept demo. Do not add API keys, real guest phone numbers, or live booking data. The public `docs/` build does not enforce vendor authentication, so keep the vendor workspace on the Node server or a configured Worker.

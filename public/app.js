@@ -1,7 +1,102 @@
 const el = (id) => document.getElementById(id);
 
 const state = { data: null, date: null, sessionId: null, busy: false, view: 'overview' };
-const VIEWS = new Set(['overview', 'frontdesk', 'inventory', 'enquiries', 'review', 'customers', 'callbot']);
+const VIEWS = new Set(['overview', 'frontdesk', 'inventory', 'enquiries', 'review', 'customers', 'callbot', 'settings']);
+
+let aiSettings = null;
+let activeCallId = null;
+let callbotBusy = false;
+
+function voiceReply(text) {
+  if (!el('callbot-speak').checked || !('speechSynthesis' in window)) return;
+  speechSynthesis.cancel();
+  const utterance = new SpeechSynthesisUtterance(text.replace(/[✦·]/g, ' '));
+  utterance.rate = 1.05;
+  speechSynthesis.speak(utterance);
+}
+
+function callbotLine(role, text) {
+  const log = el('callbot-transcript');
+  log.insertAdjacentHTML('beforeend', `<div class="callbot-line ${role}"><strong>${role === 'caller' ? 'Caller' : 'OkGhumo'}</strong><p>${esc(text).replace(/\n/g, '<br>')}</p></div>`);
+  log.scrollTop = log.scrollHeight;
+}
+
+function callbotState(status) {
+  el('callbot-status').textContent = status;
+  el('callbot-start').disabled = Boolean(activeCallId) || callbotBusy;
+  el('callbot-end').disabled = !activeCallId || callbotBusy;
+  el('callbot-input').disabled = !activeCallId || callbotBusy;
+  el('callbot-send').disabled = !activeCallId || callbotBusy;
+}
+
+async function loadCalls() {
+  const data = await api('/api/callbot/calls');
+  el('callbot-metrics').innerHTML = `<strong>${data.metrics.calls} calls</strong><span>${data.metrics.seconds}s simulated · ₹${data.metrics.hostedComparisonRupees.toFixed(2)} at ₹9/min</span>`;
+  el('callbot-calls').innerHTML = data.calls.length ? data.calls.map((call) =>
+    `<div class="callbot-call"><strong>${esc(call.caller)}</strong><span>${esc(call.status)} · ${call.seconds}s · ${call.turns} turns</span></div>`).join('') : '<p class="ai-settings-note">No calls yet. Start a test call to see the flow.</p>';
+}
+
+el('callbot-start').addEventListener('click', async () => {
+  callbotBusy = true; callbotState('Starting…'); el('callbot-message').textContent = '';
+  try {
+    const result = await api('/api/callbot/start', { caller: 'demo' });
+    if (!result.accepted) { el('callbot-message').textContent = result.say; return; }
+    activeCallId = result.call.id;
+    el('callbot-transcript').innerHTML = '';
+    callbotLine('assistant', result.say); voiceReply(result.say);
+    await loadCalls();
+  } catch (error) { el('callbot-message').textContent = error.message; }
+  finally { callbotBusy = false; callbotState(activeCallId ? 'In call' : 'Ready'); }
+});
+
+el('callbot-form').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const text = el('callbot-input').value.trim();
+  if (!activeCallId || !text || callbotBusy) return;
+  callbotBusy = true; callbotState('Thinking…');
+  el('callbot-input').value = '';
+  callbotLine('caller', text);
+  try {
+    const result = await api('/api/callbot/turn', { callId: activeCallId, text });
+    callbotLine('assistant', result.say); voiceReply(result.say);
+    if (result.action !== 'speak') { activeCallId = null; el('callbot-message').textContent = result.action === 'transfer' ? 'Handoff requested. Connect a SIP gateway to perform a live transfer.' : 'Call ended at its cost limit.'; }
+    await loadCalls();
+  } catch (error) { el('callbot-message').textContent = error.message; }
+  finally { callbotBusy = false; callbotState(activeCallId ? 'In call' : 'Ready'); }
+});
+
+el('callbot-end').addEventListener('click', async () => {
+  if (!activeCallId) return;
+  callbotBusy = true;
+  try { await api('/api/callbot/end', { callId: activeCallId }); activeCallId = null; if ('speechSynthesis' in window) speechSynthesis.cancel(); await loadCalls(); }
+  catch (error) { el('callbot-message').textContent = error.message; }
+  finally { callbotBusy = false; callbotState(activeCallId ? 'In call' : 'Ready'); }
+});
+async function loadAiSettings() {
+  aiSettings = await api('/api/vendor/ai-settings');
+  el('ai-provider').value = aiSettings.provider === 'groq' || aiSettings.provider === 'gemini' ? aiSettings.provider : 'offline';
+  el('ai-model').value = aiSettings.model || '';
+  el('ai-api-key').value = '';
+  el('ai-clear-key').checked = false;
+  renderAiSettings();
+}
+
+function renderAiSettings() {
+  const provider = el('ai-provider').value;
+  const demo = aiSettings?.storage === 'demo';
+  el('ai-key-fields').hidden = provider === 'offline';
+  const selected = aiSettings?.providers?.[provider];
+  el('ai-key-note').textContent = selected?.configured ? `Configured via ${selected.source}; leave blank to keep it` : 'No key saved for this provider';
+  el('ai-settings-status').textContent = selected?.configured ? 'Key saved' : 'AI offline';
+  el('ai-settings-test').disabled = demo || provider === 'offline' || provider !== aiSettings?.provider || !selected?.configured;
+  el('ai-provider').disabled = demo;
+  el('ai-api-key').disabled = demo;
+  el('ai-model').disabled = demo;
+  el('ai-settings-save').disabled = demo;
+  el('ai-storage-note').textContent = aiSettings?.storage === 'temporary'
+    ? 'This Worker has no AI_SETTINGS KV binding. Changes may disappear when the Worker restarts.'
+    : aiSettings?.storage === 'kv' ? 'Saved in the private Worker KV binding.' : demo ? 'The public browser demo has no private server for model keys. Connect Groq or Gemini in the local app.' : 'Saved in a private local server file. Reset demo does not remove it.';
+}
 
 const esc = (s) =>
   String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -18,17 +113,17 @@ const t12 = (hhmm) => {
 };
 
 const SCRIPTS = [
-  '6 of us for rafting this Saturday, 10 am',
-  'My son is 14 — can he do the bungee?',
-  'Do you have 4 seats paragliding tomorrow?',
-  'Hi, this is Rhea — 9811022114',
-  'Do you have lockers for laptops?',
-  'We are 14 from office, need a GST invoice',
+  'Can you recommend a relaxed weekend adventure?',
+  'How much is rafting?',
+  'Do you have bungee on Saturday?',
+  'Can I talk to someone at the desk?',
+  'Does a 14-year-old need a guardian for bungee?',
+  'Do you provide helmets?',
 ];
 
 const EMPTY_CHAT = `<div class="chat-empty">
   <p><strong>Your adventure starts with a question.</strong></p>
-  <p>Ask about prices, seats or safety rules. Try an example below and watch the live desk update as the conversation unfolds.</p>
+  <p>Ask about activities, prices or safety rules. AI answers from read-only vendor data; a person handles bookings.</p>
 </div>`;
 
 async function api(path, body) {
@@ -220,8 +315,8 @@ function renderQuestions(d) {
     )
     .join('');
 
-  const footer = `<p class="enq-note" style="margin-top:8px">${d.faqs.length} approved answers in the assistant's memory. New answers are used in the next chat, not just this one.</p>`;
-  el('questions').innerHTML = (rows || `<p class="enq-note">Nothing waiting. Ask the assistant something it doesn't know and it lands here.</p>`) + footer;
+  const footer = `<p class="enq-note" style="margin-top:8px">${d.faqs.length} desk-approved answers are available as context to the AI guide.</p>`;
+  el('questions').innerHTML = (rows || `<p class="enq-note">Nothing waiting. Add a guest question here when the desk needs to review it.</p>`) + footer;
 }
 
 const STATUS = { booked: 'Booked', open: 'Open', escalated: 'With a person', needs_answer: 'Needs answer' };
@@ -349,6 +444,8 @@ async function resetDemo() {
   const res = await api('/api/reset', {});
   state.sessionId = null;
   state.busy = false;
+  activeCallId = null;
+  callbotState('Ready');
   el('chat-log').innerHTML = EMPTY_CHAT;
   renderChips([]);
   const badge = el('identity-badge');
@@ -378,6 +475,7 @@ function showView(view, updateHash = true) {
     else button.removeAttribute('aria-current');
   });
   if (updateHash && location.hash !== `#${view}`) history.pushState(null, '', `#${view}`);
+  if (view === 'callbot') loadCalls().catch((error) => { el('callbot-message').textContent = error.message; });
   window.scrollTo(0, 0);
 }
 
@@ -446,9 +544,55 @@ el('new-chat').addEventListener('click', () => {
   el('chat-input').focus();
 });
 
+el('ai-provider').addEventListener('change', () => {
+  el('ai-api-key').value = '';
+  el('ai-model').value = aiSettings?.providers?.[el('ai-provider').value]?.model || '';
+  el('ai-clear-key').checked = false;
+  renderAiSettings();
+});
+async function testAiConnection() {
+  const button = el('ai-settings-test');
+  const message = el('ai-settings-message');
+  button.disabled = true;
+  message.classList.remove('error');
+  message.textContent = 'Checking the provider…';
+  try {
+    const result = await api('/api/vendor/ai-settings/test', {});
+    message.classList.toggle('error', !result.ok);
+    message.textContent = result.ok ? `Connected to ${result.provider === 'groq' ? 'Groq' : 'Gemini'} (${result.model}).` : result.error;
+  } catch (error) {
+    message.classList.add('error');
+    message.textContent = error.message;
+  } finally { renderAiSettings(); }
+}
+el('ai-settings-test').addEventListener('click', testAiConnection);
+el('ai-settings-form').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const button = el('ai-settings-save');
+  const message = el('ai-settings-message');
+  button.disabled = true;
+  message.classList.remove('error');
+  message.textContent = 'Saving…';
+  try {
+    aiSettings = await api('/api/vendor/ai-settings', {
+      provider: el('ai-provider').value,
+      apiKey: el('ai-api-key').value,
+      model: el('ai-model').value.trim(),
+      clearKey: el('ai-clear-key').checked,
+    });
+    el('ai-api-key').value = '';
+    el('ai-clear-key').checked = false;
+    renderAiSettings();
+    if (aiSettings.configured) await testAiConnection();
+    else message.textContent = 'Saved. Customer chat is offline until Groq or Gemini is connected.';
+  } catch (error) { message.classList.add('error'); message.textContent = error.message; }
+  finally { button.disabled = false; }
+});
+
 renderScripts();
 renderChat([], []);
 showView(location.hash.slice(1), false);
 window.addEventListener('hashchange', () => showView(location.hash.slice(1), false));
 window.addEventListener('popstate', () => showView(location.hash.slice(1), false));
 load().catch((err) => console.error(err));
+loadAiSettings().catch((err) => { el('ai-settings-message').textContent = err.message; });

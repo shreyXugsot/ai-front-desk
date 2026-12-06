@@ -3,10 +3,16 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomBytes } from 'node:crypto';
-import { createStore, TODAY, dayLabel } from './lib/store.mjs';
-import { createAssistant } from './lib/assistant.mjs';
+import { createStore, todayISO, dayLabel } from './lib/store.mjs';
+import { createChatService } from './lib/chat-service.mjs';
+import { createCallbot } from './lib/callbot.mjs';
+import { testProviderConnection } from './lib/chat-provider.mjs';
+import { effectiveEnv, settingsStatus, updateSettings } from './lib/ai-settings.mjs';
+import { localAiSettings } from './lib/local-ai-settings.mjs';
+import { loadEnv } from './lib/load-env.mjs';
 import { passwordMatches, sessionCookie, hasVendorSession, clearSessionCookie } from './lib/vendor-auth.mjs';
 
+await loadEnv();
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(ROOT, 'public');
 const PORT = Number(process.env.PORT) > 0 ? Number(process.env.PORT) : 4321;
@@ -19,7 +25,11 @@ const loginAttempts = new Map();
 if (!process.env.VENDOR_PASSWORD) console.log(`Demo vendor password: ${VENDOR_PASSWORD}`);
 
 let store = createStore();
-let assistant = createAssistant(store);
+const chatSessions = new Map();
+const aiSettingsFile = localAiSettings(ROOT);
+let aiSettings = await aiSettingsFile.read();
+const chatService = () => createChatService({ store, sessions: chatSessions, env: effectiveEnv(process.env, aiSettings) });
+let callbot = createCallbot({ store, chatService });
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -56,7 +66,8 @@ function readBody(req) {
 }
 
 function state(dateISO) {
-  const date = store.days.includes(dateISO) ? dateISO : TODAY;
+  const today = todayISO();
+  const date = store.days.includes(dateISO) ? dateISO : today;
   return {
     operator: store.operator,
     today: store.today,
@@ -84,7 +95,7 @@ function state(dateISO) {
         status: s.status,
       })),
     })),
-    stats: store.stats(TODAY),
+    stats: store.stats(today),
     enquiries: [...store.enquiries]
       .sort((a, b) => b.createdAt - a.createdAt)
       .slice(0, 14)
@@ -147,6 +158,9 @@ const server = http.createServer(async (req, res) => {
     }
 
     const vendor = await hasVendorSession(req.headers.cookie, SESSION_SECRET);
+    const callbotPath = url.pathname.startsWith('/api/callbot/');
+    const bridgeToken = req.headers.authorization?.match(/^Bearer (.+)$/)?.[1];
+    const bridge = callbotPath && process.env.CALLBOT_BRIDGE_TOKEN && await passwordMatches(bridgeToken, process.env.CALLBOT_BRIDGE_TOKEN);
     if (url.pathname === '/api/vendor/logout' && req.method === 'POST') {
       return send(res, 200, { ok: true }, { 'set-cookie': clearSessionCookie(COOKIE_SECURE) });
     }
@@ -161,19 +175,57 @@ const server = http.createServer(async (req, res) => {
       if (vendor) { res.writeHead(302, { location: '/vendor' }).end(); return; }
       return serveStatic(res, '/vendor-login.html');
     }
-    if (url.pathname.startsWith('/api/') && url.pathname !== '/api/chat' && !vendor) {
+    if (url.pathname.startsWith('/api/') && !['/api/chat', '/api/chat/meta'].includes(url.pathname) && !vendor && !bridge) {
       return send(res, 401, { error: 'Vendor sign-in required' });
     }
+    if (callbotPath && req.method === 'POST') {
+      const origin = req.headers.origin;
+      if (origin && new URL(origin).origin !== url.origin) return send(res, 403, { error: 'Invalid request origin' });
+      const body = await readBody(req);
+      const result = url.pathname === '/api/callbot/start' ? await callbot.start(body)
+        : url.pathname === '/api/callbot/turn' ? await callbot.turn(body)
+        : url.pathname === '/api/callbot/end' ? callbot.end(body)
+        : { error: 'Not found', status: 404 };
+      return send(res, result.status || 200, result);
+    }
+    if (url.pathname === '/api/callbot/calls' && req.method === 'GET') return vendor ? send(res, 200, callbot.list()) : send(res, 403, { error: 'Vendor sign-in required' });
+    if (url.pathname === '/api/vendor/ai-settings' && req.method === 'GET') {
+      return send(res, 200, settingsStatus(process.env, aiSettings, 'local'));
+    }
+    if (url.pathname === '/api/vendor/ai-settings' && req.method === 'POST') {
+      const origin = req.headers.origin;
+      if (origin && new URL(origin).host !== req.headers.host) return send(res, 403, { error: 'Invalid request origin' });
+      const body = await readBody(req);
+      let next;
+      try { next = updateSettings(aiSettings, body); }
+      catch (error) { return send(res, 400, { error: error.message }); }
+      await aiSettingsFile.write(next);
+      aiSettings = next;
+      return send(res, 200, settingsStatus(process.env, aiSettings, 'local'));
+    }
+    if (url.pathname === '/api/vendor/ai-settings/test' && req.method === 'POST') {
+      const origin = req.headers.origin;
+      if (origin && new URL(origin).host !== req.headers.host) return send(res, 403, { error: 'Invalid request origin' });
+      return send(res, 200, await testProviderConnection({ env: effectiveEnv(process.env, aiSettings) }));
+    }
+    if (url.pathname === '/api/chat/meta' && req.method === 'GET') return send(res, 200, chatService().info());
     if (url.pathname === '/api/state' && req.method === 'GET') {
       return send(res, 200, state(url.searchParams.get('date')));
     }
 
     if (url.pathname === '/api/chat' && req.method === 'POST') {
       const body = await readBody(req);
-      let session = body.sessionId ? assistant.get(body.sessionId) : null;
-      if (!session) session = assistant.newSession();
-      const result = assistant.respond(session, body.message);
-      return send(res, 200, result);
+      const service = chatService();
+      let session = body.sessionId ? service.getSession(body.sessionId) : null;
+      if (!session) session = service.newSession();
+      if (typeof body.message !== 'string' || !body.message.trim() || body.message.length > 500) return send(res, 400, { error: 'Message must be 1–500 characters' });
+      try {
+        const result = await service.reply(session, body.message);
+        return send(res, 200, result);
+      } catch (error) {
+        const status = /provider is not configured/i.test(error.message) ? 503 : 502;
+        return send(res, status, { error: error.message });
+      }
     }
 
     if (url.pathname === '/api/slot/cancel' && req.method === 'POST') {
@@ -215,8 +267,9 @@ const server = http.createServer(async (req, res) => {
 
     if (url.pathname === '/api/reset' && req.method === 'POST') {
       store = createStore();
-      assistant = createAssistant(store);
-      return send(res, 200, { ok: true, state: state(TODAY) });
+      chatSessions.clear();
+      callbot = createCallbot({ store, chatService });
+      return send(res, 200, { ok: true, state: state(todayISO()) });
     }
 
     if (url.pathname.startsWith('/api/')) return send(res, 404, { error: 'Not found' });
